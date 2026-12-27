@@ -1,0 +1,115 @@
+/* Glass. main.js adds .window-frosted and the --glass-* settings, and
+   puts the live feed in .glass-feed when frost is above 0. */
+
+body.window-frosted {
+  --glass-base: color-mix(in srgb, var(--interactive-accent) var(--glass-accent, 10%), var(--background-primary));
+  --glass-window: color-mix(in srgb, var(--glass-base) var(--glass-tint, 60%), transparent);
+  /* Denser: the window itself is see-through, so blur alone can't hide text underneath */
+  --glass-floating: color-mix(in srgb, var(--glass-base) 94%, transparent);
+  --glass-raised: color-mix(in srgb, var(--mono-100) 6%, transparent);
+  --glass-edge: color-mix(in srgb, var(--mono-100) 14%, transparent);
+  --glass-blur: blur(24px) saturate(140%);
+
+  --tab-background-active: var(--glass-raised);
+  --canvas-background: transparent;
+}
+
+/* One sheet of tint over the whole window... */
+body.window-frosted {
+  background-color: var(--glass-window) !important;
+}
+
+/* With frost on, the live feed covers the body, so the tint goes over it instead */
+.glass-feed {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.glass-feed:not(.is-live) {
+  visibility: hidden;
+}
+
+.glass-feed video {
+  position: absolute;
+  top: 0;
+  left: 0;
+  max-width: none;
+  object-fit: fill;
+}
+
+.glass-feed::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-color: var(--glass-window);
+  backdrop-filter: blur(var(--glass-frost, 0px));
+}
+
+/* ...and nothing opaque on top of it, so every panel matches */
+.window-frosted :is(
+  .app-container,
+  .horizontal-main-container,
+  .titlebar,
+  .titlebar-button-container,
+  .workspace,
+  .workspace-ribbon,
+  .workspace-split,
+  .workspace-tabs,
+  .workspace-tab-header-container,
+  .workspace-tab-container,
+  .workspace-leaf,
+  .workspace-leaf-content,
+  .workspace-sidedock-vault-profile,
+  .sidebar-toggle-button,
+  .view-header,
+  .view-content,
+  .status-bar
+),
+.window-frosted .workspace-ribbon::before {
+  background-color: transparent !important;
+}
+
+.window-frosted .view-header-title-container::after {
+  background: none !important;
+}
+
+/* Menus, dialogs and popovers: their own frosted pane */
+.window-frosted :is(.menu, .modal, .prompt, .popover, .suggestion-container) {
+  background-color: var(--glass-floating);
+  backdrop-filter: var(--glass-blur);
+  border-color: var(--glass-edge);
+}
+
+.window-frosted .modal-bg {
+  background-color: rgba(0, 0, 0, 0.35);
+}
+
+/* Settings and other dialogs in their own window: the window is already the glass */
+.window-frosted.is-popout-modal .modal {
+  background-color: transparent;
+  backdrop-filter: none;
+}
+
+.window-frosted :is(.vertical-tab-header, .vertical-tab-content) {
+  background-color: transparent;
+}
+
+.window-frosted .vertical-tab-content {
+  --background-primary-alt: var(--glass-raised);
+  --setting-items-background: var(--glass-raised);
+}
+
+/* The active tab's curved feet are drawn with solid shadows; they show as squares on glass */
+.window-frosted .workspace-tab-header.is-active::before,
+.window-frosted .workspace-tab-header.is-active::after {
+  display: none;
+}
+
+/* Bucket cards (bucket-cards.css snippet) */
+.window-frosted .bucket {
+  --bucket-card-bg: var(--glass-raised);
+  --bucket-card-border: var(--glass-edge);
+}

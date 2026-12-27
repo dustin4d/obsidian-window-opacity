@@ -1,0 +1,9 @@
+{
+	"id": "window-opacity",
+	"name": "Window Opacity",
+	"version": "1.4.0",
+	"minAppVersion": "1.0.0",
+	"description": "Makes this vault's windows see-through, with an adjustable tint and frost.",
+	"author": "Dustin",
+	"isDesktopOnly": true
+}
