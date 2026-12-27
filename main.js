@@ -5,22 +5,22 @@
  * tint over it. Text stays solid.
  *
  * Windows' own blur has one fixed strength, so for an adjustable frost the plugin
- * takes a live feed of the screen, lines it up behind the UI, and blurs that.
- * These windows are excluded from screen capture meanwhile: otherwise they would
- * see themselves in the feed. So with frost on, they don't show up in screenshots,
- * recordings or screen sharing. The feed is only displayed, never stored or sent.
- * At frost 0 there is no feed and no exclusion.
+ * takes a live feed of the desktop, lines it up behind the UI, and blurs that. The
+ * feed is of the desktop window only, so other windows, including these, are never
+ * in it. It is only displayed, never stored or sent. At frost 0 there is no feed.
  * Covers the main window, popped-out notes, and Settings.
  */
 const { Plugin, PluginSettingTab, Setting } = require("obsidian");
+const { execFile } = require("child_process");
 
 const DEFAULTS = {
-  frost: 0, // pixels: how much to blur what is behind the window
+  frost: 0, // pixels: how much to blur the desktop
   tint: 60, // percent: how strongly the glass is tinted
   accent: 10, // percent: how much accent colour is in the tint
 };
 const FALLBACK_OPACITY = 0.9;
-const FEED = { maxWidth: 960, maxHeight: 540, maxFrameRate: 30 }; // it gets blurred anyway
+const FEED_SCALE = 0.5; // half size is plenty: it gets blurred anyway
+const FEED_FPS = 30;
 const TICK_MS = 200; // how often to check whether windows moved or were hidden
 const RETRY_MS = 10000; // after the feed fails
 const CLASS = "window-frosted";
@@ -34,8 +34,8 @@ module.exports = class WindowOpacity extends Plugin {
     delete this.settings.blur;
 
     this.popouts = new Set();
-    this.feeds = new Map(); // display id -> { stream } (stream is null while starting)
-    this.layers = new Map(); // window -> { el, video, display, now }
+    this.feed = null; // { stream } (stream is null while starting)
+    this.layers = new Map(); // window -> { el, video, now }
     this.retryAt = 0;
 
     // Popouts that were already open when the plugin loaded
@@ -78,7 +78,7 @@ module.exports = class WindowOpacity extends Plugin {
     this.unloaded = true;
     window.cancelAnimationFrame(this.frame);
     this.eachWindow((win) => this.clear(win));
-    for (const id of [...this.feeds.keys()]) this.stopFeed(id);
+    this.stopFeed();
   }
 
   apply() {
@@ -104,76 +104,75 @@ module.exports = class WindowOpacity extends Plugin {
     this.layers.delete(win);
   }
 
-  // --- Frost: a live, blurred feed of what is behind the window ------------
+  // --- Frost: a live, blurred feed of the desktop --------------------------
 
-  /** Keeps feeds and windows matched up: slow when idle, every frame while moving. */
+  /** Keeps the feed and windows matched up: slow when idle, every frame while moving. */
   tick() {
     if (this.unloaded) return;
-    const needed = new Set();
+    let needed = false;
     let moved = false;
     this.eachWindow((win) => {
       if (this.settings.frost <= 0 || win.document.hidden) return this.removeLayer(win);
       if (this.place(win)) moved = true;
-      needed.add(this.layers.get(win).display.id);
+      needed = true;
     });
-    for (const id of [...this.feeds.keys()]) if (!needed.has(id)) this.stopFeed(id);
-    for (const id of needed) if (!this.feeds.has(id)) this.startFeed(id);
+    if (!needed) this.stopFeed();
+    else if (!this.feed) this.startFeed();
     this.eachWindow((win) => this.connect(win));
 
     this.stillFrames = moved ? 0 : (this.stillFrames ?? 0) + 1;
     window.cancelAnimationFrame(this.frame);
-    if (this.stillFrames < 30 && needed.size) {
+    if (this.stillFrames < 30 && needed) {
       this.frame = window.requestAnimationFrame(() => this.tick());
     }
   }
 
-  async startFeed(id) {
+  async startFeed() {
     if (Date.now() < this.retryAt) return;
     const feed = { stream: null };
-    this.feeds.set(id, feed);
+    this.feed = feed;
     try {
-      const sources = await window.electron.remote.desktopCapturer.getSources({
-        types: ["screen"],
-        thumbnailSize: { width: 0, height: 0 },
-      });
-      const source = sources.find((s) => s.display_id === String(id));
-      if (!source) throw new Error(`no capture source for display ${id}`);
+      this.desktopHandle ??= await findDesktopWindow();
+      const { all } = desktopLayout();
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
           mandatory: {
             chromeMediaSource: "desktop",
-            chromeMediaSourceId: source.id,
-            ...FEED,
+            chromeMediaSourceId: `window:${this.desktopHandle}:0`,
+            maxWidth: Math.round(all.width * FEED_SCALE),
+            maxHeight: Math.round(all.height * FEED_SCALE),
+            maxFrameRate: FEED_FPS,
           },
         },
       });
       // No longer wanted by the time it was ready
-      if (this.feeds.get(id) !== feed) return stopStream(stream);
+      if (this.feed !== feed) return stopStream(stream);
       feed.stream = stream;
-      // Ends by itself on sleep, or when a screen is unplugged; tick() restarts it
+      // Ends by itself if Explorer restarts; tick() then starts a new one
       stream.getVideoTracks()[0].addEventListener("ended", () => {
-        if (this.feeds.get(id) === feed) this.stopFeed(id);
+        this.desktopHandle = null;
+        if (this.feed === feed) this.stopFeed();
       });
       this.tick();
     } catch (e) {
       console.warn("Window Opacity: no live feed, so no frost", e);
+      this.desktopHandle = null;
       this.retryAt = Date.now() + RETRY_MS;
-      if (this.feeds.get(id) === feed) this.stopFeed(id);
+      if (this.feed === feed) this.stopFeed();
     }
   }
 
-  stopFeed(id) {
-    const feed = this.feeds.get(id);
-    this.feeds.delete(id);
+  stopFeed() {
+    const { feed } = this;
+    this.feed = null;
     if (feed?.stream) stopStream(feed.stream);
   }
 
-  /** Shows the feed for whichever screen the window is on. */
   connect(win) {
     const layer = this.layers.get(win);
     if (!layer) return;
-    const stream = this.feeds.get(layer.display.id)?.stream ?? null;
+    const stream = this.feed?.stream ?? null;
     if (layer.video.srcObject === stream) return;
     layer.el.classList.remove("is-live"); // plain clear glass until frames arrive
     layer.video.srcObject = stream;
@@ -192,6 +191,8 @@ module.exports = class WindowOpacity extends Plugin {
       el.append(video);
       win.document.body.append(el);
       layer = { el, video };
+      // The desktop changed size: a screen was added, removed or rearranged
+      video.addEventListener("resize", () => (layer.now = null));
       this.layers.set(win, layer);
     }
     const now = [
@@ -201,20 +202,27 @@ module.exports = class WindowOpacity extends Plugin {
     if (now === layer.now) return false;
     layer.now = now;
 
-    layer.display = window.electron.remote.screen.getDisplayNearestPoint({
+    const display = window.electron.remote.screen.getDisplayNearestPoint({
       x: Math.round(win.screenX + win.outerWidth / 2),
       y: Math.round(win.screenY + win.outerHeight / 2),
     });
-    const { bounds, scaleFactor } = layer.display;
+    // The feed spans every screen, in physical pixels; windows are placed in
+    // scaled ones. Convert using the scale of the screen this window is on.
+    const { all, physical } = desktopLayout();
+    const here = physical(display);
+    const scale = display.bounds.width / here.width;
+    const left = display.bounds.x + (all.x - here.x) * scale;
+    const topEdge = display.bounds.y + (all.y - here.y) * scale;
+
     // Obsidian's zoom changes the size of a CSS pixel; undo it for the feed
-    const zoom = win.devicePixelRatio / scaleFactor;
+    const zoom = win.devicePixelRatio / display.scaleFactor;
     const border = (win.outerWidth - win.innerWidth * zoom) / 2;
     const top = win.outerHeight - win.innerHeight * zoom - border;
     const { style } = layer.video;
-    style.width = `${bounds.width / zoom}px`;
-    style.height = `${bounds.height / zoom}px`;
-    const x = (bounds.x - win.screenX - border) / zoom;
-    const y = (bounds.y - win.screenY - top) / zoom;
+    style.width = `${(all.width * scale) / zoom}px`;
+    style.height = `${(all.height * scale) / zoom}px`;
+    const x = (left - win.screenX - border) / zoom;
+    const y = (topEdge - win.screenY - top) / zoom;
     style.transform = `translate(${x}px, ${y}px)`;
     return true;
   }
@@ -239,7 +247,6 @@ module.exports = class WindowOpacity extends Plugin {
       native.setOpacity(FALLBACK_OPACITY);
       return;
     }
-    native.setContentProtection(this.settings.frost > 0);
     const { body } = win.document;
     body.style.setProperty("--glass-frost", `${this.settings.frost}px`);
     body.classList.add(CLASS);
@@ -256,13 +263,54 @@ module.exports = class WindowOpacity extends Plugin {
     body.style.removeProperty("--glass-accent");
     const native = win.electronWindow;
     native.setOpacity(1);
-    native.setContentProtection(false);
     native.setBackgroundMaterial?.("none");
     native.setBackgroundColor(
       document.body.classList.contains("theme-light") ? "#ffffff" : "#1c1c1c"
     );
   }
 };
+
+/** Every screen together, in physical pixels, and a way to get one screen's part. */
+function desktopLayout() {
+  const { screen } = window.electron.remote;
+  const physical = (display) => screen.dipToScreenRect(null, display.bounds);
+  const rects = screen.getAllDisplays().map(physical);
+  const x = Math.min(...rects.map((r) => r.x));
+  const y = Math.min(...rects.map((r) => r.y));
+  return {
+    physical,
+    all: {
+      x,
+      y,
+      width: Math.max(...rects.map((r) => r.x + r.width)) - x,
+      height: Math.max(...rects.map((r) => r.y + r.height)) - y,
+    },
+  };
+}
+
+/**
+ * The handle of the desktop window, which the wallpaper is drawn in. Electron leaves
+ * it out of its list of windows, so ask Windows for it through PowerShell.
+ */
+function findDesktopWindow() {
+  const script =
+    "Add-Type -Namespace WindowOpacity -Name User32 -MemberDefinition " +
+    "'[DllImport(\"user32.dll\")] public static extern System.IntPtr GetShellWindow();'; " +
+    "[WindowOpacity.User32]::GetShellWindow().ToInt64()";
+  return new Promise((resolve, reject) => {
+    execFile(
+      `${process.env.SystemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      { windowsHide: true, timeout: 20000 },
+      (error, stdout) => {
+        const handle = stdout?.trim();
+        if (error) reject(error);
+        else if (!/^[1-9]\d*$/.test(handle)) reject(new Error("desktop window not found"));
+        else resolve(handle);
+      }
+    );
+  });
+}
 
 function stopStream(stream) {
   for (const track of stream.getTracks()) track.stop();
@@ -279,7 +327,7 @@ class GlassTab extends PluginSettingTab {
     this.slider(
       "frost",
       "Frost amount",
-      "Pixels of blur. 0 is perfectly clear. Above 0, this vault's windows won't appear in screenshots, recordings or screen sharing.",
+      "Pixels of blur. 0 is perfectly clear and shows other windows; above 0, only the desktop shows through.",
       0,
       60
     );
